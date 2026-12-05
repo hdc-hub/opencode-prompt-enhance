@@ -201,12 +201,13 @@ const styles = `
 
 /* Session pages: the host packs plugin pills into one flex row in the composer lane.
    The :has selector scopes this to the row holding our own pill, so other pills stay put.
-   margin-inline-start:auto pushes that row to the far right of the lane. */
+   aria-label is the pill's title, so every state and locale must be listed here:
+   enhance / enhancing / restore, in en, zh-CN and zh. */
 [data-component="session-plugin-pills"]:has([data-slot="session-plugin-pill"][aria-label="用 AI 改写这段提示词"]),
 [data-component="session-plugin-pills"]:has([data-slot="session-plugin-pill"][aria-label="Rewrite this prompt with AI"]),
 [data-component="session-plugin-pills"]:has([data-slot="session-plugin-pill"][aria-label="点击取消"]),
 [data-component="session-plugin-pills"]:has([data-slot="session-plugin-pill"][aria-label="Click to cancel"]),
-[data-component="session-plugin-pills"]:has([data-slot="session-plugin-pill"][aria-label="恢复原文"]),
+[data-component="session-plugin-pills"]:has([data-slot="session-plugin-pill"][aria-label="恢复增强前的提示词"]),
 [data-component="session-plugin-pills"]:has([data-slot="session-plugin-pill"][aria-label="Restore the original prompt"]) {
   order: 2 !important;
   margin-inline-start: auto;
