@@ -2,7 +2,7 @@ import {
   Command,
   ComposerPill,
   Plugin,
-  type SessionScreen,
+  Style,
 } from "@opencode/plugin/gui"
 import { createStore } from "solid-js/store"
 import sparkle from "./icons/sparkle.svg?raw"
@@ -21,7 +21,17 @@ interface Run {
   controller: AbortController
 }
 
+/** The small part of the composer an enhancement needs, so drafts and sessions share one implementation. */
+interface ComposerAccess {
+  text(): string
+  setText(value: string): void
+  focus(): void
+}
+
 const MAX_INPUT_DEFAULT = 8000
+
+// The draft page has no routed session or `SessionScreen`, so its state lives under a fixed key.
+const DRAFT_KEY = "__draft__"
 
 // OpenCode's free models, ordered for prompt rewriting: fast first, then fallbacks.
 // A failure on one (including the shared free-usage limit) moves to the next.
@@ -50,6 +60,14 @@ function parseModel(value: unknown): ModelRef | undefined {
 const [entries, setEntries] = createStore<Record<string, Entry | undefined>>({})
 const active = new Map<string, Run>()
 let sequence = 0
+// Set whenever a draft-page enhancement changes state; the button is plain DOM and
+// repaints through this hook rather than a reactive effect.
+let onDraftStateChange: (() => void) | undefined
+
+function setEntry(key: string, entry: Entry): void {
+  setEntries(key, entry)
+  if (key === DRAFT_KEY) onDraftStateChange?.()
+}
 
 function optionNumber(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback
@@ -72,6 +90,128 @@ function current(key: string, run: Run): boolean {
 function settle(key: string, run: Run): void {
   if (current(key, run)) active.delete(key)
 }
+
+/**
+ * Reads the composer editor the same way the host parses it: text nodes, `<br>` as a
+ * line break and mentions by their text. Used only for the draft page, which the
+ * plugin API does not expose as a `SessionScreen`.
+ */
+function editorText(editor: HTMLElement): string {
+  let out = ""
+  const visit = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      out += node.textContent ?? ""
+      return
+    }
+    if (!(node instanceof HTMLElement)) return
+    if (node.tagName === "BR") {
+      out += "\n"
+      return
+    }
+    for (const child of Array.from(node.childNodes)) visit(child)
+    if ((node.tagName === "DIV" || node.tagName === "P") && node.nextSibling) out += "\n"
+  }
+  for (const child of Array.from(editor.childNodes)) visit(child)
+  return out
+}
+
+/** Replaces the editor content through a real `input`, so the host's composer store applies it. */
+function setEditorText(editor: HTMLElement, value: string): void {
+  if (!editor.isConnected) return
+  editor.focus()
+  const selection = window.getSelection()
+  if (!selection) return
+  const range = document.createRange()
+  range.selectNodeContents(editor)
+  selection.removeAllRanges()
+  selection.addRange(range)
+
+  const normalized = value.replace(/\r\n?/g, "\n")
+  const multiline = normalized.includes("\n")
+  const payload = multiline
+    ? normalized.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+    : normalized
+
+  // Same commands the host's paste handler uses, so its onInput parser runs.
+  if (typeof document.execCommand === "function" && document.execCommand(multiline ? "insertHTML" : "insertText", false, payload))
+    return
+
+  // Fallback: replace the DOM directly and emit an input event, matching the host's own fallback.
+  range.deleteContents()
+  range.insertNode(document.createTextNode(normalized))
+  range.collapse(false)
+  selection.removeAllRanges()
+  selection.addRange(range)
+  editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste", data: normalized }))
+}
+
+function draftComposer(): ComposerAccess | undefined {
+  const slot = document.querySelector<HTMLElement>('[data-slot="new-session-composer"]')
+  if (!slot) return undefined
+  const editor =
+    slot.querySelector<HTMLElement>('[data-component="composer-editor"]') ??
+    slot.querySelector<HTMLElement>('[contenteditable="true"], [contenteditable=""]')
+  if (!editor) return undefined
+  return {
+    text: () => (editor.isConnected ? editorText(editor) : ""),
+    setText: (value) => setEditorText(editor, value),
+    focus: () => editor.focus(),
+  }
+}
+
+// Kept independent of opencode's own configuration: every style is contributed by this plugin.
+const styles = `
+[data-slot="new-session-composer"] { position: relative; }
+.prompt-enhance-draft-row {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  min-height: 32px;
+  pointer-events: none;
+}
+.prompt-enhance-draft-button {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding-inline: 8px;
+  border: 0.5px solid transparent;
+  border-radius: 8px;
+  background: var(--v2-background-bg-base);
+  box-shadow: var(--v2-elevation-raised);
+  color: var(--v2-text-text-base);
+  font-size: 13px;
+  font-weight: 440;
+  line-height: var(--line-height-compact);
+  letter-spacing: -0.04px;
+  white-space: nowrap;
+  cursor: pointer;
+  outline: none;
+}
+[data-color-scheme="dark"] .prompt-enhance-draft-button { background: var(--v2-background-bg-layer-01); }
+@media (hover: hover) {
+  .prompt-enhance-draft-button:hover:not(:active) {
+    background-image: linear-gradient(var(--v2-overlay-simple-overlay-hover), var(--v2-overlay-simple-overlay-hover));
+  }
+}
+.prompt-enhance-draft-button:focus-visible { outline: 2px solid var(--v2-border-border-focus); outline-offset: 2px; }
+.prompt-enhance-draft-icon { display: flex; width: 16px; height: 16px; align-items: center; justify-content: center; color: var(--v2-icon-icon-muted); }
+.prompt-enhance-draft-icon svg { width: 16px; height: 16px; }
+
+/* Session pages: the host packs plugin pills into one flex row in the composer lane.
+   The :has selector scopes this to the row holding our own pill, so other pills stay put.
+   margin-inline-start:auto pushes that row to the far right of the lane. */
+[data-component="session-plugin-pills"]:has([data-slot="session-plugin-pill"][aria-label="用 AI 改写这段提示词"]),
+[data-component="session-plugin-pills"]:has([data-slot="session-plugin-pill"][aria-label="Rewrite this prompt with AI"]),
+[data-component="session-plugin-pills"]:has([data-slot="session-plugin-pill"][aria-label="点击取消"]),
+[data-component="session-plugin-pills"]:has([data-slot="session-plugin-pill"][aria-label="Click to cancel"]),
+[data-component="session-plugin-pills"]:has([data-slot="session-plugin-pill"][aria-label="恢复原文"]),
+[data-component="session-plugin-pills"]:has([data-slot="session-plugin-pill"][aria-label="Restore the original prompt"]) {
+  order: 2 !important;
+  margin-inline-start: auto;
+}
+`
 
 export default Plugin.define({
   i18n: {
@@ -129,6 +269,8 @@ export default Plugin.define({
   },
   icons: { sparkle },
   setup(ctx) {
+    ctx.add(Style, styles)
+
     const maxInput = optionNumber(ctx.options.maxInputChars, MAX_INPUT_DEFAULT)
     const configuredTarget = optionNumber(ctx.options.targetChars, 0)
 
@@ -163,11 +305,10 @@ export default Plugin.define({
       if (!run) return
       active.delete(key)
       run.controller.abort()
-      setEntries(key, { phase: "idle" })
+      setEntry(key, { phase: "idle" })
     }
 
-    async function enhance(key: string, screen: SessionScreen): Promise<void> {
-      const composer = screen.composer
+    async function enhance(key: string, composer: ComposerAccess): Promise<void> {
       const text = composer.text()
 
       if (!text.trim()) {
@@ -181,7 +322,7 @@ export default Plugin.define({
       }
 
       const run = begin(key)
-      setEntries(key, { phase: "busy", original: text })
+      setEntry(key, { phase: "busy", original: text })
 
       const prompt = buildEnhancePrompt(text, {
         targetChars:
@@ -243,7 +384,7 @@ export default Plugin.define({
 
       if (usedIndex === -1) {
         settle(key, run)
-        setEntries(key, { phase: "idle" })
+        setEntry(key, { phase: "idle" })
 
         const limited = /free usage limit|rate_limit|429/i.test(lastError ?? "")
         fail(limited ? ctx.t("toast.limit") : ctx.t("toast.failed"), lastError)
@@ -258,17 +399,19 @@ export default Plugin.define({
 
       if (!enhanced) {
         settle(key, run)
-        setEntries(key, { phase: "idle" })
+        setEntry(key, { phase: "idle" })
         fail(ctx.t("toast.failed"))
         return
       }
 
       const routed = ctx.sessions.current()
-      const target = ctx.screen.current()?.composer
+      const stillOnTarget =
+        composer.text() === text &&
+        (key === DRAFT_KEY || (!!routed && sessionKey(routed.id) === key))
 
-      if (!routed || sessionKey(routed.id) !== key || !target || target.text() !== text) {
+      if (!stillOnTarget) {
         settle(key, run)
-        setEntries(key, { phase: "idle" })
+        setEntry(key, { phase: "idle" })
         ctx.toast.show({ variant: "default", title: ctx.t("toast.discarded") })
         return
       }
@@ -276,29 +419,29 @@ export default Plugin.define({
       settle(key, run)
 
       if (enhanced === text) {
-        setEntries(key, { phase: "idle" })
+        setEntry(key, { phase: "idle" })
         ctx.toast.show({ variant: "default", title: ctx.t("toast.noChange") })
         return
       }
 
-      target.setText(enhanced)
-      target.focus()
-      setEntries(key, { phase: "done", original: text, result: enhanced })
+      composer.setText(enhanced)
+      composer.focus()
+      setEntry(key, { phase: "done", original: text, result: enhanced })
     }
 
-    function restore(key: string, screen: SessionScreen): void {
+    function restore(key: string, composer: ComposerAccess): void {
       const entry = entries[key]
       if (!entry || entry.phase !== "done" || entry.result === undefined || entry.original === undefined) return
 
-      if (screen.composer.text() !== entry.result) {
-        setEntries(key, { phase: "idle" })
+      if (composer.text() !== entry.result) {
+        setEntry(key, { phase: "idle" })
         ctx.toast.show({ variant: "default", title: ctx.t("toast.restoreBlocked") })
         return
       }
 
-      screen.composer.setText(entry.original)
-      screen.composer.focus()
-      setEntries(key, { phase: "idle" })
+      composer.setText(entry.original)
+      composer.focus()
+      setEntry(key, { phase: "idle" })
     }
 
     ctx.add(ComposerPill, {
@@ -323,7 +466,7 @@ export default Plugin.define({
             label: ctx.t("pill.restore"),
             icon: "arrow-undo-down",
             title: ctx.t("pill.restore.title"),
-            run: () => restore(key, input.screen),
+            run: () => restore(key, input.screen.composer),
           }
         }
 
@@ -333,10 +476,112 @@ export default Plugin.define({
           label: ctx.t("pill.enhance"),
           icon: ctx.icons.sparkle,
           title: ctx.t("pill.enhance.title"),
-          run: () => void enhance(key, input.screen),
+          run: () => void enhance(key, input.screen.composer),
         }
       },
     })
+
+    // The draft (new conversation) page has no ComposerPill row. Add an equivalent
+    // button there so the first prompt can be enhanced, without touching the host.
+    // This is plain DOM, driven by events: a createEffect that returns early before
+    // reading any signal would never be scheduled again, so reactive scheduling is
+    // intentionally avoided here.
+    let draftRow: HTMLDivElement | undefined
+
+    function view(key: string, text: string): { label: string; title: string; show: boolean } {
+      const entry = entries[key]
+      if (entry?.phase === "busy") {
+        return { label: ctx.t("pill.enhancing"), title: ctx.t("pill.enhancing.title"), show: true }
+      }
+      if (entry?.phase === "done" && entry.result !== undefined && text === entry.result) {
+        return { label: ctx.t("pill.restore"), title: ctx.t("pill.restore.title"), show: true }
+      }
+      return { label: ctx.t("pill.enhance"), title: ctx.t("pill.enhance.title"), show: !!text.trim() }
+    }
+
+    function runDraft(): void {
+      try {
+        const composer = draftComposer()
+        if (!composer) {
+          ctx.toast.show({ variant: "error", title: ctx.t("toast.failed") })
+          return
+        }
+        const text = composer.text()
+        const entry = entries[DRAFT_KEY]
+
+        if (entry?.phase === "busy") {
+          cancel(DRAFT_KEY)
+          syncDraftButton()
+          return
+        }
+        if (entry?.phase === "done" && entry.result !== undefined && text === entry.result) {
+          restore(DRAFT_KEY, composer)
+          syncDraftButton()
+          return
+        }
+        void enhance(DRAFT_KEY, composer)
+          .catch((error) => {
+            setEntry(DRAFT_KEY, { phase: "idle" })
+            fail(ctx.t("toast.failed"), error instanceof Error ? error.message : String(error))
+          })
+          .finally(syncDraftButton)
+      } catch (error) {
+        setEntry(DRAFT_KEY, { phase: "idle" })
+        fail(ctx.t("toast.failed"), error instanceof Error ? error.message : String(error))
+      }
+    }
+
+    function renderDraftButton(): void {
+      if (!draftRow) return
+      const button = draftRow.firstElementChild as HTMLButtonElement | null
+      if (!button) return
+      const state = view(DRAFT_KEY, draftComposer()?.text() ?? "")
+      const label = draftRow.querySelector<HTMLElement>(".prompt-enhance-draft-label")
+      const display = state.show ? "" : "none"
+
+      if (label && label.textContent !== state.label) label.textContent = state.label
+      if (button.title !== state.title) button.title = state.title
+      if (button.style.display !== display) button.style.display = display
+    }
+
+    function syncDraftButton(): void {
+      const slot = document.querySelector<HTMLElement>('[data-slot="new-session-composer"]')
+      if (!slot) {
+        draftRow?.remove()
+        draftRow = undefined
+        return
+      }
+
+      if (!draftRow || draftRow.parentElement !== slot) {
+        draftRow?.remove()
+        draftRow = document.createElement("div")
+        draftRow.className = "prompt-enhance-draft-row"
+        const button = document.createElement("button")
+        button.type = "button"
+        button.className = "prompt-enhance-draft-button"
+        button.innerHTML =
+          `<span class="prompt-enhance-draft-icon">${sparkle}</span>` +
+          `<span class="prompt-enhance-draft-label"></span>`
+        button.addEventListener("click", runDraft)
+        draftRow.appendChild(button)
+        slot.prepend(draftRow)
+      }
+      renderDraftButton()
+    }
+
+    // Entry state changes (busy / done / idle) repaint the button through this hook;
+    // the button is plain DOM and must not depend on reactive scheduling.
+    const refreshDraftButton = () => {
+      if (draftRow) renderDraftButton()
+    }
+    onDraftStateChange = refreshDraftButton
+
+    syncDraftButton()
+    const observer = new MutationObserver(syncDraftButton)
+    // Observe `document`, not `document.body`: setup runs synchronously and body may
+    // not be attached yet, and a throw here would fail the whole plugin.
+    observer.observe(document, { childList: true, subtree: true, characterData: true })
+    document.addEventListener("input", refreshDraftButton, true)
 
     ctx.add(
       Command,
@@ -356,20 +601,29 @@ export default Plugin.define({
 
           const key = sessionKey(session.id)
           const entry = entries[key]
+          const composer = screen.composer
 
           if (entry?.phase === "busy") {
             cancel(key)
             return
           }
 
-          if (entry?.phase === "done" && entry.result !== undefined && screen.composer.text() === entry.result) {
-            restore(key, screen)
+          if (entry?.phase === "done" && entry.result !== undefined && composer.text() === entry.result) {
+            restore(key, composer)
             return
           }
 
-          void enhance(key, screen)
+          void enhance(key, composer)
         },
       }),
     )
+
+    return () => {
+      observer.disconnect()
+      document.removeEventListener("input", refreshDraftButton, true)
+      draftRow?.remove()
+      draftRow = undefined
+      cancel(DRAFT_KEY)
+    }
   },
 })
